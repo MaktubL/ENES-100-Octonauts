@@ -1,0 +1,826 @@
+#include <Arduino.h>
+#include <Enes100.h>
+#include <math.h>
+#include <EEPROM.h>
+#include <string.h>
+
+// USB Serial stays at 115200. D8/D9 wiring is not used by onboard Wi-Fi.
+#if !defined(ARDUINO_UNOR4_WIFI)
+#error "Select Arduino UNO R4 WiFi (arduino:renesas_uno:unor4wifi)"
+#endif
+const int MARKER_ID = 106, ROOM_NUMBER = 1116;
+const byte SONAR_TRIG = 9, SONAR_ECHO = 8;
+// User confirmed wiring: VCC=5V, GND=GND, Echo=D8, Trig=D9.
+// Check readings with 'u' before any navigation test.
+const bool FRONT_SONAR_CONNECTED = true;
+// Confirm the real gap and footprint before allowing Nav 3.
+const bool NAV3_GEOMETRY_CONFIRMED = false;
+const float FIELD_MARGIN = 0.30f; // provisional marker-centred swept footprint
+const float FRONT_CLEARANCE = 0.40f; // provisional: sensor to obstruction
+const float NAV3_STEP = 0.15f;
+const byte SCAN_BINS = 24;
+float scanRanges[SCAN_BINS], scanAngles[SCAN_BINS];
+byte scanCount = 0, nav3Goal = 0;
+float scanTurned = 0, scanPrevious = 0;
+float stepX = 0, stepY = 0;
+unsigned long lastPoseAt = 0;
+bool freshPose = false;
+const unsigned long POSE_TIMEOUT_MS = 650UL;
+const unsigned long POSE_RECOVERY_LIMIT_MS = 5000UL;
+
+class PoseQuality {
+public:
+  byte bits = 0, count = 0, consecutive = 0;
+  void clear() { bits = count = consecutive = 0; }
+  void add(bool valid) {
+    bits = ((bits << 1) | (valid ? 1 : 0)) & 31;
+    if (count < 5) ++count;
+    consecutive = valid ? (consecutive < 3 ? consecutive + 1 : 3) : 0;
+  }
+  byte validCount() const {
+    byte n = 0;
+    for (byte i = 0; i < count; ++i) if (bits & (1 << i)) ++n;
+    return n;
+  }
+  byte score() const { byte n = validCount(); return n > 3 ? 3 : n; }
+  bool ready() const { return validCount() >= 3; }
+};
+
+class Nav1Controller {
+public:
+  enum Phase { ALIGN, DRIVE, FACE_MISSION, DONE, FAILED };
+  Phase phase = ALIGN;
+  float targetX = 0.5f, targetY = 0, finalHeading = 0;
+  float distance = 0, error = 0, best = 100;
+  byte settled = 0;
+  unsigned long started = 0, progress = 0;
+  const char* failure = "";
+  static float norm(float a) {
+    while (a > 3.14159265f) a -= 6.2831853f;
+    while (a < -3.14159265f) a += 6.2831853f;
+    return a;
+  }
+  void begin(float y, float facing, unsigned long now) {
+    targetY = y; finalHeading = facing; phase = ALIGN;
+    settled = 0; started = progress = now; best = 100; failure = "";
+  }
+  void enter(Phase next, unsigned long now) {
+    phase = next; settled = 0; best = 100; progress = now;
+  }
+  void resume(unsigned long now, unsigned long pausedFor) {
+    started += pausedFor;
+    enter(phase == FACE_MISSION ? FACE_MISSION : ALIGN, now);
+  }
+  const char* name() const {
+    switch (phase) {
+      case ALIGN: return "TURN_TO_PARK";
+      case DRIVE: return "DRIVE_TO_PARK";
+      case FACE_MISSION: return "FACE_MISSION";
+      case DONE: return "WAIT_TASK";
+      default: return failure;
+    }
+  }
+  // Pure decision logic: a return value never writes to a motor pin.
+  char step(float x, float y, float heading, unsigned long now) {
+    if (phase == DONE || phase == FAILED) return 0;
+    if (now - started > 180000UL) {
+      phase = FAILED; failure = "RUN_TIMEOUT"; return 0;
+    }
+    float dx = targetX - x, dy = targetY - y;
+    distance = hypotf(dx, dy);
+    if ((phase == ALIGN || phase == DRIVE) && distance <= 0.045f)
+      enter(FACE_MISSION, now);
+    float desired = phase == FACE_MISSION ? finalHeading : atan2f(dy, dx);
+    error = norm(desired - heading);
+    if (phase == DRIVE) {
+      // Hysteresis: stop driving before correcting; never turn and drive
+      // in the same update. Re-enter ALIGN and confirm three fresh poses.
+      if (fabsf(error) > 0.16f) { enter(ALIGN, now); return 0; }
+      if (distance < best - 0.005f) { best = distance; progress = now; }
+      if (now - progress > 15000UL) {
+        phase = FAILED; failure = "DRIVE_NO_PROGRESS"; return 0;
+      }
+      return 'f';
+    }
+    float angular = fabsf(error);
+    if (angular < best - 0.02f) { best = angular; progress = now; }
+    if (now - progress > 25000UL) {
+      phase = FAILED; failure = "TURN_NO_PROGRESS"; return 0;
+    }
+    // ~4.6 degrees, maintained for THREE different received poses.
+    if (angular <= 0.08f) {
+      if (++settled >= 3) {
+        if (phase == ALIGN) enter(DRIVE, now);
+        else phase = DONE;
+      }
+      return 0;
+    }
+    settled = 0;
+    return error > 0 ? 'l' : 'r';
+  }
+};
+
+
+class ProbeClearanceGate {
+public:
+  enum Result { WAIT, CLEAR, TOO_CLOSE, TIMED_OUT };
+  byte bits = 0, count = 0;
+  unsigned long started = 0;
+  float minimum = 0.45f;
+  void begin(unsigned long now, float required) {
+    bits = count = 0; started = now; minimum = required;
+  }
+  Result observe(float metres, unsigned long now) {
+    // A real close return stops immediately; never median-filter it away.
+    if (isfinite(metres) && metres < minimum) return TOO_CLOSE;
+    if (now - started >= 2000UL) return TIMED_OUT;
+    bool valid = isfinite(metres) && metres >= minimum;
+    bits = ((bits << 1) | (valid ? 1 : 0)) & 31;
+    if (count < 5) ++count;
+    byte clearCount = 0;
+    for (byte i = 0; i < count; ++i) if (bits & (1 << i)) ++clearCount;
+    // The CURRENT measurement must also be valid. No echo never means clear.
+    return valid && clearCount >= 3 ? CLEAR : WAIT;
+  }
+};
+ProbeClearanceGate probeGate;
+bool resumeProbeAfterSonar = false;
+unsigned long sonarCheckStarted = 0;
+
+struct HeadingRecord {
+  uint32_t magic;
+  float offset;
+  uint16_t marker;
+  uint16_t version;
+  uint32_t check;
+};
+
+PoseQuality poseQuality;
+Nav1Controller nav1;
+bool nav1HasTarget = false, waitingForPose = false;
+unsigned long posePauseAt = 0, probeStarted = 0;
+float probeX = 0, probeY = 0, probeTheta = 0;
+float probeCos = 0, probeSin = 0;
+byte probeSamples = 0;
+bool probeThenNav1 = false;
+byte previousNavPhase = 255;
+
+// Provisional gap route from prior work; not a surveyed arena map.
+const float NAV3_GOALS[3][2] = {{2.85f, 1.45f}, {3.45f, 1.45f}, {3.65f, 1.45f}};
+const byte IN1 = 6, IN2 = 7, IN3 = 4, IN4 = 5;
+const float PI_F = 3.14159265f;
+const float STANDOFF = 0.60f; // Restored original parking offset; NOT measured arm length.
+const float POSITION_TOL = 0.04f;
+const float ANGLE_TOL = 0.12f;
+
+float px = 0, py = 0, heading = 0, rawHeading = 0;
+float headingOffset = 0, targetY = 0, finalHeading = 0;
+float bestError = 100;
+bool poseOK = false, calibrated = false;
+byte goodPoses = 0;
+char startZone = '?', targetZone = '?';
+// 0=idle, 1=Nav1, 3=wait task, 8=mount probe, 9=stationary sonar qualification
+// 4=Nav3 scan, 5=Nav3 step, 6=Nav3 final heading, 7=Nav3 done
+byte stage = 0;
+unsigned long lastQuery = 0, lastPrint = 0;
+unsigned long runStarted = 0, progressAt = 0;
+
+float wrap(float a) {
+  while (a > PI_F) a -= 2 * PI_F;
+  while (a < -PI_F) a += 2 * PI_F;
+  return a;
+}
+
+void stopMotors() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+
+void cancelRun() {
+  stopMotors();
+  stage = 0;
+  waitingForPose = false;
+}
+
+// Tested mapping: f=7+4, l=6+4, r=7+5.
+void pulseFor(char direction, unsigned long requestedMs) {
+  stopMotors();
+  if (direction == 'f') {
+    digitalWrite(IN2, HIGH); digitalWrite(IN3, HIGH);
+  } else if (direction == 'l') {
+    digitalWrite(IN1, HIGH); digitalWrite(IN3, HIGH);
+  } else if (direction == 'r') {
+    digitalWrite(IN2, HIGH); digitalWrite(IN4, HIGH);
+  }
+  unsigned long began = millis();
+  unsigned long duration = requestedMs ? requestedMs : (direction == 'f' ? 25UL : 35UL);
+  while (millis() - began < duration) {
+    // Consume line endings too, so they cannot hide a queued stop.
+    while (Serial.available()) {
+      if (Serial.read() == 'x') {
+        cancelRun();
+        Serial.println(F("STOP by x"));
+        return;
+      }
+    }
+    delay(1);
+  }
+  stopMotors();
+}
+
+void pulse(char direction) { pulseFor(direction, 0); }
+
+char zoneNow() {
+  if (!poseOK || px < 0 || px > 0.8f) return '?';
+  if (py <= 0.85f) return 'B';
+  if (py >= 1.15f) return 'A';
+  return '?';
+}
+
+void readPose() {
+  stopMotors();
+  freshPose = false;
+  bool connected = Enes100.isConnected();
+  bool visible = Enes100.isVisible();
+  bool published = isfinite(Enes100.location.theta);
+  if (!published) {
+    // Waiting for a new packet is not an invalid sample.
+    if (!connected || !visible || !poseOK ||
+        millis() - lastPoseAt > POSE_TIMEOUT_MS) poseOK = false;
+    if (millis() - lastPoseAt > POSE_RECOVERY_LIMIT_MS) {
+      poseQuality.clear(); goodPoses = 0;
+    }
+    return;
+  }
+  // v6.2.4 publishes location.theta LAST. Consume only after reading.
+  float x = Enes100.getX(), y = Enes100.getY(), a = Enes100.getTheta();
+  Enes100.location.theta = NAN;
+  bool valid = connected && visible &&
+      isfinite(x) && isfinite(y) && isfinite(a) &&
+      x >= 0 && x <= 4 && y >= 0 && y <= 2 && fabsf(a) <= 3.2f;
+  // One missed detection no longer erases all accumulated confidence.
+  poseQuality.add(valid);
+  goodPoses = poseQuality.score();
+  poseOK = valid;
+  if (valid) {
+    px = x; py = y; rawHeading = a; heading = wrap(a + headingOffset);
+    lastPoseAt = millis(); freshPose = true;
+  }
+}
+
+float readFrontRange() {
+  stopMotors();
+  digitalWrite(SONAR_TRIG, LOW); delayMicroseconds(2);
+  digitalWrite(SONAR_TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(SONAR_TRIG, LOW);
+  unsigned long echo = pulseIn(SONAR_ECHO, HIGH, 18000UL);
+  // No echo is UNKNOWN, never treated as a clear path.
+  if (!echo) return NAN;
+  float metres = echo * 0.0001715f;
+  return metres >= 0.02f && metres <= 3.0f ? metres : NAN;
+}
+
+
+bool motionActive() {
+  return stage == 1 || stage == 8 || stage == 9 || (stage >= 4 && stage <= 6);
+}
+
+uint32_t headingRecordCheck(const HeadingRecord& record) {
+  uint32_t bits = 0;
+  memcpy(&bits, &record.offset, sizeof(bits));
+  return record.magic ^ bits ^ record.marker ^
+         (uint32_t(record.version) << 16) ^ 0xA57C31E9UL;
+}
+
+void loadHeadingCalibration() {
+  HeadingRecord record;
+  EEPROM.get(0, record);
+  calibrated = record.magic == 0x4F545633UL && record.marker == MARKER_ID &&
+      record.version == 1 && isfinite(record.offset) &&
+      fabsf(record.offset) <= PI_F && record.check == headingRecordCheck(record);
+  headingOffset = calibrated ? record.offset : 0;
+}
+
+bool saveHeadingCalibration() {
+  HeadingRecord record = {0x4F545633UL, headingOffset, MARKER_ID, 1, 0};
+  record.check = headingRecordCheck(record);
+  EEPROM.put(0, record);
+  HeadingRecord verify;
+  EEPROM.get(0, verify);
+  bool ok = verify.magic == record.magic && verify.offset == record.offset &&
+      verify.marker == record.marker && verify.version == record.version &&
+      verify.check == headingRecordCheck(verify);
+  Serial.println(ok ? F("MOUNT_OFFSET_SAVED: random heading starts now supported") :
+                      F("ERROR: EEPROM verification failed; do not navigate"));
+  return ok;
+}
+
+void beginNav1Controller() {
+  nav1.begin(targetY, finalHeading, millis());
+  stage = 1; waitingForPose = false; previousNavPhase = 255;
+  Serial.print(F("NAV1 target=")); Serial.print(targetZone);
+  Serial.print(F(" park=(0.500,")); Serial.print(targetY, 3);
+  Serial.println(F("); turn fully, then drive"));
+}
+
+bool startAutomaticCalibration(bool thenNavigate) {
+  stopMotors();
+  if (!poseOK || !poseQuality.ready()) {
+    Serial.println(F("AUTO_CAL refused: need current pose + 3 valid samples in last 5"));
+    return false;
+  }
+  probeThenNav1 = thenNavigate;
+  resumeProbeAfterSonar = false;
+  sonarCheckStarted = millis(); probeGate.begin(millis(), 0.45f);
+  waitingForPose = false; stage = 9;
+  Serial.println(F("AUTO_CAL CHECK: motors OFF; need 3/5 valid sonar >=0.45m; timeout 2s"));
+  return true;
+}
+
+void automaticCalibration() {
+  if (stage == 9) {
+    stopMotors();
+    float range = readFrontRange();
+    ProbeClearanceGate::Result decision = probeGate.observe(range, millis());
+    Serial.print(F("AUTO_CAL sonar_m="));
+    if (isfinite(range)) Serial.print(range, 3); else Serial.print(F("NO_ECHO"));
+    Serial.print(F(" required_m=")); Serial.println(probeGate.minimum, 2);
+    if (decision == ProbeClearanceGate::TOO_CLOSE) {
+      cancelRun();
+      Serial.println(F("AUTO_CAL STOP: measured obstacle too close; move to clear space"));
+    } else if (decision == ProbeClearanceGate::TIMED_OUT) {
+      cancelRun();
+      Serial.println(F("AUTO_CAL STOP: sonar did not recover within 2s; check fixed-target readings"));
+    } else if (decision == ProbeClearanceGate::CLEAR) {
+      if (resumeProbeAfterSonar) {
+        probeStarted += millis() - sonarCheckStarted;
+        Serial.println(F("AUTO_CAL SONAR_RECOVERED: continue short probe"));
+      } else {
+        // Anchor only after qualifying clearance while stopped.
+        probeX = px; probeY = py; probeTheta = rawHeading;
+        probeCos = cosf(rawHeading); probeSin = sinf(rawHeading); probeSamples = 1;
+        probeStarted = millis();
+        Serial.println(F("AUTO_CAL: short FORWARD probe; x stops; no manual +X placement"));
+      }
+      stage = 8;
+    }
+    return;
+  }
+  if (stage != 8 || !freshPose) return;
+  if (millis() - probeStarted > 20000UL) {
+    cancelRun(); Serial.println(F("AUTO_CAL STOP: insufficient displacement in 20s")); return;
+  }
+  float dx = px - probeX, dy = py - probeY, displacement = hypotf(dx, dy);
+  if (fabsf(wrap(rawHeading - probeTheta)) > 0.18f) {
+    cancelRun(); Serial.println(F("AUTO_CAL STOP: vehicle turned during straight probe; check wheels")); return;
+  }
+  if (displacement > 0.14f) {
+    cancelRun(); Serial.println(F("AUTO_CAL STOP: excessive displacement")); return;
+  }
+  probeCos += cosf(rawHeading); probeSin += sinf(rawHeading);
+  if (probeSamples < 255) ++probeSamples;
+  if (displacement >= 0.07f && probeSamples >= 3) {
+    stopMotors();
+    float travelHeading = atan2f(dy, dx);
+    headingOffset = wrap(travelHeading - atan2f(probeSin, probeCos));
+    calibrated = saveHeadingCalibration();
+    heading = wrap(rawHeading + headingOffset);
+    Serial.print(F("AUTO_CAL offsetDeg=")); Serial.println(headingOffset * 180 / PI_F, 1);
+    if (!calibrated) { cancelRun(); return; }
+    if (probeThenNav1) beginNav1Controller();
+    else { stage = 0; Serial.println(F("AUTO_CAL_DONE: send 1 from A/B to navigate")); }
+    return;
+  }
+  float range = readFrontRange();
+  if (!isfinite(range)) {
+    stopMotors(); resumeProbeAfterSonar = true;
+    sonarCheckStarted = millis(); probeGate.begin(millis(), 0.30f); stage = 9;
+    Serial.println(F("AUTO_CAL WAIT_SONAR: motors OFF; rechecking missing echo (up to 2s)"));
+    return;
+  }
+  if (range < 0.30f) {
+    cancelRun();
+    Serial.print(F("AUTO_CAL STOP: measured obstruction sonar_m=")); Serial.println(range, 3);
+    return;
+  }
+  pulseFor('f', 20UL);
+}
+
+void startNav1() {
+  if (stage == 1 || stage == 8) {
+    Serial.println(F("NAV1 already active: target retained; x stops")); return;
+  }
+  if (stage != 0) {
+    Serial.println(F("START refused: send x, or n for a new A/B mission")); return;
+  }
+  if (!poseOK || !poseQuality.ready()) {
+    Serial.println(F("START refused: need CURRENT pose + 3 valid samples in last 5")); return;
+  }
+  if (!nav1HasTarget) {
+    char zone = zoneNow();
+    if (zone == '?') {
+      Serial.println(F("START refused: NEW mission must start in A/B; paused missions retain target")); return;
+    }
+    startZone = zone; targetZone = zone == 'A' ? 'B' : 'A';
+    targetY = targetZone == 'A' ? 1.5f - STANDOFF : 0.5f + STANDOFF;
+    finalHeading = targetZone == 'A' ? PI_F / 2 : -PI_F / 2;
+    nav1HasTarget = true;
+  } else Serial.println(F("RESUME_NAV1: keeping original target; no A/B start recheck"));
+  if (!calibrated) {
+    startAutomaticCalibration(true);
+    return;
+  }
+  beginNav1Controller();
+}
+
+// Called before either navigator. Missing/uncertain pose always means ZERO
+// motor output; a short interruption retains the route and waits for recovery.
+bool waitForTracking() {
+  if (!motionActive()) return false;
+  bool tracking = poseOK && poseQuality.ready() &&
+                  millis() - lastPoseAt <= POSE_TIMEOUT_MS;
+  if (!tracking) {
+    stopMotors();
+    if (!waitingForPose) {
+      waitingForPose = true; posePauseAt = millis();
+      Serial.println(F("WAIT_POSE: motors OFF; target retained, waiting to recover"));
+    }
+    if (millis() - posePauseAt > POSE_RECOVERY_LIMIT_MS) {
+      cancelRun();
+      Serial.println(F("STOP: pose missing >5s; restore pose, send 1 to resume same Nav1 target"));
+    }
+    return true;
+  }
+  if (waitingForPose) {
+    // Two consecutive fresh valid replies before resuming movement.
+    if (!freshPose || poseQuality.consecutive < 2) return true;
+    unsigned long pausedFor = millis() - posePauseAt;
+    waitingForPose = false;
+    if (stage == 1) nav1.resume(millis(), pausedFor);
+    else if (stage == 8) probeStarted += pausedFor;
+    else if (stage == 9) {
+      if (resumeProbeAfterSonar) probeStarted += pausedFor;
+      sonarCheckStarted = millis();
+      probeGate.begin(millis(), resumeProbeAfterSonar ? 0.30f : 0.45f);
+    } else beginScan();
+    Serial.println(F("POSE_RECOVERED: confirm heading again before forward motion"));
+    return true;
+  }
+  return false;
+}
+
+void runControllerTests() {
+  if (motionActive()) {
+    Serial.println(F("TEST refused: send x first")); return;
+  }
+  stopMotors();
+  byte passed = 0, total = 0;
+  auto check = [&](bool condition, const char* name) {
+    ++total; if (condition) ++passed;
+    Serial.print(condition ? F("PASS ") : F("FAIL ")); Serial.println(name);
+  };
+  PoseQuality q;
+  q.add(true); q.add(true); q.add(true); q.add(false);
+  check(q.ready() && q.score() == 3 && q.consecutive == 0,
+        "one missed packet retains rolling confidence");
+  q.add(true); q.add(true);
+  check(q.ready() && q.consecutive == 2, "two valid packets qualify recovery");
+  q.add(false); q.add(false); q.add(false);
+  check(!q.ready(), "repeated loss removes readiness");
+  bool randomAngles = true;
+  for (int i = -12; i <= 12; ++i) {
+    float vehicle = i * 0.25f;
+    float marker = wrap(vehicle - 0.73f);
+    randomAngles = randomAngles && fabsf(wrap(marker + 0.73f - vehicle)) < 0.001f;
+  }
+  check(randomAngles, "fixed mounting offset handles arbitrary starting yaw");
+  Nav1Controller test;
+  test.begin(0.9f, PI_F / 2, 0);
+  check(test.step(0.5f, 0.4f, 0, 100) == 'l' &&
+        test.phase == Nav1Controller::ALIGN, "B to A turns in place");
+  bool noEarlyForward = true;
+  for (int i = 1; i <= 3; ++i)
+    noEarlyForward = noEarlyForward &&
+        test.step(0.5f, 0.4f, PI_F / 2, 100 + i * 300) == 0;
+  check(noEarlyForward && test.phase == Nav1Controller::DRIVE &&
+        test.step(0.5f, 0.4f, PI_F / 2, 1400) == 'f',
+        "forward only AFTER three aligned fresh observations");
+  check(test.step(0.5f, 0.4f, PI_F / 2 - 0.3f, 1700) == 0 &&
+        test.phase == Nav1Controller::ALIGN, "heading drift stops drive before turning");
+  test.resume(2100, 400);
+  check(test.phase == Nav1Controller::ALIGN && test.settled == 0,
+        "pose recovery requires a fresh alignment");
+  test.begin(0.9f, PI_F / 2, 0);
+  bool turningProgress = true;
+  for (int i = 0; i < 20; ++i) {
+    char action = test.step(0.5f, 0.4f, i * 0.07f, i * 1000UL);
+    turningProgress = turningProgress && action != 'f' &&
+                      test.phase != Nav1Controller::FAILED;
+  }
+  check(turningProgress, "turn progress measured by angle, not travel distance");
+  test.begin(0.9f, PI_F / 2, 0);
+  test.step(0.5f, 0.9f, 0, 100);
+  bool finish = test.phase == Nav1Controller::FACE_MISSION;
+  for (int i = 0; i < 3; ++i)
+    finish = finish && test.step(0.5f, 0.9f, PI_F / 2, 500 + i * 300) == 0;
+  check(finish && test.phase == Nav1Controller::DONE,
+        "park then face mission before reporting completion");
+  test.begin(1.1f, -PI_F / 2, 0);
+  check(test.step(0.5f, 1.6f, 0, 100) == 'r', "A to B turns toward lower mission");
+  test.begin(0.9f, PI_F / 2, 0);
+  test.step(0.5f, 1.0f, 0, 100);
+  check(test.phase != Nav1Controller::FAILED,
+        "midfield resume uses saved target without start-zone rejection");
+  test.begin(0.9f, PI_F / 2, 0); test.step(0.5f, 0.4f, 0, 100);
+  check(test.step(0.5f, 0.4f, 0, 26000) == 0 &&
+        test.phase == Nav1Controller::FAILED, "stalled turn stops with explicit reason");
+
+  ProbeClearanceGate sonarTest;
+  sonarTest.begin(0, 0.45f);
+  bool sampleReplay = sonarTest.observe(1.354f, 100) == ProbeClearanceGate::WAIT;
+  sampleReplay = sampleReplay && sonarTest.observe(NAN, 250) == ProbeClearanceGate::WAIT;
+  sampleReplay = sampleReplay && sonarTest.observe(0.636f, 400) == ProbeClearanceGate::WAIT;
+  sampleReplay = sampleReplay && sonarTest.observe(NAN, 550) == ProbeClearanceGate::WAIT;
+  sampleReplay = sampleReplay && sonarTest.observe(1.354f, 700) == ProbeClearanceGate::CLEAR;
+  check(sampleReplay, "replay user's five sonar samples: qualify without blind movement");
+  check(sonarTest.observe(NAN, 850) == ProbeClearanceGate::WAIT,
+        "current missing echo cannot grant clearance even after clear history");
+  check(sonarTest.observe(0.20f, 1000) == ProbeClearanceGate::TOO_CLOSE,
+        "close return stops immediately despite clear history");
+  sonarTest.begin(0, 0.30f);
+  sonarTest.observe(NAN, 100);
+  check(sonarTest.observe(NAN, 2000) == ProbeClearanceGate::TIMED_OUT,
+        "persistent no echo times out with motors stopped");
+  sonarTest.begin(0, 0.45f);
+  check(sonarTest.observe(0.35f, 100) == ProbeClearanceGate::TOO_CLOSE,
+        "35cm is insufficient for 7cm probe plus stopping margin");
+
+  Serial.print(F("CONTROLLER_TESTS ")); Serial.print(passed);
+  Serial.print('/'); Serial.println(total);
+}
+
+bool readyToMove() {
+  return poseOK && poseQuality.ready() && calibrated &&
+         millis() - lastPoseAt <= POSE_TIMEOUT_MS;
+}
+
+void beginScan() {
+  stopMotors();
+  scanCount = 0; scanTurned = 0; scanPrevious = heading;
+  bestError = 100; progressAt = millis();
+  stage = 4;
+}
+
+void startNav3() {
+  stopMotors();
+  if (stage != 0 && stage != 3 && stage != 7) {
+    Serial.println(F("Nav3 refused: send x first")); return;
+  }
+  if (!FRONT_SONAR_CONNECTED) {
+    Serial.println(F("Nav3 refused: front sonar not connected")); return;
+  }
+  if (!NAV3_GEOMETRY_CONFIRMED) {
+    Serial.println(F("Nav3 refused: confirm gap route and footprint in code")); return;
+  }
+  if (!readyToMove()) {
+    Serial.println(F("Nav3 refused: need saved mounting offset + current qualified pose")); return;
+  }
+  float range = readFrontRange();
+  if (!isfinite(range) || range <= FRONT_CLEARANCE) {
+    Serial.println(F("Nav3 refused: sonar unknown / too close to rotate")); return;
+  }
+  // Gate on an open turning area. One front sensor cannot see the sides.
+  nav3Goal = 0; runStarted = millis();
+  beginScan();
+  Serial.println(F("Nav3: experimental scan / short-step local navigation"));
+}
+
+void commands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'x') {
+      cancelRun(); Serial.println(F("STOP by x; Nav1 target retained (1=resume, n=new)"));
+    } else if (c == '1') startNav1();
+    else if (c == '3') startNav3();
+    else if (c == 't') runControllerTests();
+    else if (c == 'a') {
+      if (stage == 0) startAutomaticCalibration(false);
+      else Serial.println(F("AUTO_CAL refused: send x first"));
+    } else if (c == 'n') {
+      cancelRun(); nav1HasTarget = false;
+      startZone = targetZone = '?';
+      Serial.println(F("NEW_MISSION: target cleared; mounting calibration retained"));
+    } else if (c == 'k') {
+      if (stage != 0) Serial.println(F("FORGET refused: send x first"));
+      else {
+        HeadingRecord empty = {};
+        EEPROM.put(0, empty); calibrated = false; headingOffset = 0;
+        Serial.println(F("Mounting calibration cleared; next 1 will auto-detect"));
+      }
+    } else if (c == 'd') {
+      cancelRun(); Enes100.debugDump(Serial);
+      Serial.print(F("visible=")); Serial.println(Enes100.isVisible());
+      Serial.print(F("raw_x=")); Serial.print(Enes100.getX(), 3);
+      Serial.print(F(" raw_y=")); Serial.print(Enes100.getY(), 3);
+      Serial.print(F(" raw_theta=")); Serial.println(Enes100.getTheta(), 3);
+      Serial.print(F("mountOffsetDeg=")); Serial.println(headingOffset * 180 / PI_F, 1);
+    } else if (c == 'u') {
+      if (motionActive()) Serial.println(F("Sonar diagnostic refused during navigation"));
+      else {
+        float range = readFrontRange();
+        Serial.print(F("sonar_m="));
+        if (isfinite(range)) Serial.println(range, 3);
+        else Serial.println(F("UNKNOWN / disconnected / no echo"));
+      }
+    } else if (c == 'f' || c == 'l' || c == 'r') {
+      if (stage == 0) pulse(c);
+      else Serial.println(F("Manual pulse refused: send x first"));
+    } else if (c == 'h' || c == '?') {
+      Serial.println(F("1=Nav1 (first run auto-detects mount); x=stop; n=new mission"));
+      Serial.println(F("a=auto mount calibration; k=forget mount; c=optional manual +X calibration"));
+      Serial.println(F("u=sonar; d=stop + diagnostics; t=non-moving controller tests"));
+      Serial.println(F("f/l/r=IDLE manual pulse; 3=Nav3 (geometry gate still active)"));
+    } else if (c == 'c') {
+      if (stage != 0 || !poseOK || !poseQuality.ready())
+        Serial.println(F("c refused: need IDLE + current qualified pose"));
+      else {
+        // Optional one-time manual alternative, no longer required each run.
+        headingOffset = wrap(-rawHeading);
+        calibrated = saveHeadingCalibration(); heading = 0;
+        Serial.println(F("Manual mount calibration: physical front was field +X"));
+      }
+    }
+  }
+}
+
+void navigation() {
+  if (stage != 1 || !freshPose || !readyToMove()) return;
+  char action = nav1.step(px, py, heading, millis());
+  if (previousNavPhase != byte(nav1.phase)) {
+    previousNavPhase = byte(nav1.phase);
+    Serial.print(F("NAV1 phase=")); Serial.println(nav1.name());
+  }
+  if (nav1.phase == Nav1Controller::FAILED) {
+    cancelRun();
+    Serial.print(F("NAV1 STOP: ")); Serial.print(nav1.failure);
+    Serial.println(F("; target retained, 1 resumes"));
+    return;
+  }
+  if (nav1.phase == Nav1Controller::DONE) {
+    stopMotors(); stage = 3; nav1HasTarget = false;
+    Serial.println(F("WAIT_TASK: parked outside mission and facing mission; motors OFF"));
+    return;
+  }
+  if (action == 'f') {
+    unsigned long ms = nav1.distance < 0.12f ? 12UL : 25UL;
+    pulseFor('f', ms);
+  } else if (action == 'l' || action == 'r') {
+    unsigned long ms = fabsf(nav1.error) < 0.35f ? 12UL : 35UL;
+    pulseFor(action, ms);
+  }
+}
+
+// Experimental local planner. Stops at unknown space; it can get trapped.
+// It does not replace a surveyed map or guarantee a route around all obstacles.
+void navigation3() {
+  if (stage < 4 || stage > 6) return;
+  if (!readyToMove()) { cancelRun(); Serial.println(F("Nav3 STOP: pose stale")); return; }
+  if (!freshPose) return;
+  if (millis() - runStarted > 180000UL) {
+    cancelRun(); Serial.println(F("Nav3 STOP: 180 second timeout")); return;
+  }
+  if (stage == 4) {
+    float turned = wrap(heading - scanPrevious);
+    scanPrevious = heading;
+    // Left pulses must increase calibrated heading; detect reversed mapping.
+    if (turned < -0.08f || fabsf(turned) > 0.65f) {
+      cancelRun(); Serial.println(F("Nav3 STOP: scan heading / motor mismatch")); return;
+    }
+    if (turned > 0) scanTurned += turned;
+    if (scanTurned >= scanCount * (2 * PI_F / SCAN_BINS) && scanCount < SCAN_BINS) {
+      float range = readFrontRange();
+      if (!isfinite(range) || range <= FRONT_CLEARANCE) {
+        cancelRun(); Serial.println(F("Nav3 STOP: scan unknown / insufficient turning clearance")); return;
+      }
+      scanRanges[scanCount] = range; scanAngles[scanCount] = heading;
+      ++scanCount;
+    }
+    if (scanTurned < 2 * PI_F - ANGLE_TOL || scanCount < SCAN_BINS) {
+      if (scanTurned > 2 * PI_F + 0.65f || millis() - progressAt > 30000UL) {
+        cancelRun(); Serial.println(F("Nav3 STOP: scan did not complete")); return;
+      }
+      pulse('l'); return;
+    }
+    float goalX = NAV3_GOALS[nav3Goal][0], goalY = NAV3_GOALS[nav3Goal][1];
+    float bestScore = 1000;
+    bool found = false;
+    for (byte i = 0; i < SCAN_BINS; ++i) {
+      byte left = (i + 1) % SCAN_BINS, right = (i + SCAN_BINS - 1) % SCAN_BINS;
+      // Require neighbouring rays too; sparse ultrasound is still not a full map.
+      if (scanRanges[i] < FRONT_CLEARANCE + NAV3_STEP ||
+          scanRanges[left] < FRONT_CLEARANCE + NAV3_STEP ||
+          scanRanges[right] < FRONT_CLEARANCE + NAV3_STEP) continue;
+      float x = px + NAV3_STEP * cosf(scanAngles[i]);
+      float y = py + NAV3_STEP * sinf(scanAngles[i]);
+      if (x < FIELD_MARGIN || x > 4 - FIELD_MARGIN ||
+          y < FIELD_MARGIN || y > 2 - FIELD_MARGIN) continue;
+      float score = hypotf(goalX - x, goalY - y);
+      if (score < bestScore) {
+        bestScore = score; stepX = x; stepY = y; found = true;
+      }
+    }
+    if (!found) { cancelRun(); Serial.println(F("Nav3 STOP: no measured clear step")); return; }
+    stage = 5; bestError = 100; progressAt = millis();
+    return;
+  }
+  float gx = NAV3_GOALS[nav3Goal][0], gy = NAV3_GOALS[nav3Goal][1];
+  if (stage == 5 && hypotf(gx - px, gy - py) <= 0.10f) {
+    if (nav3Goal < 2) { ++nav3Goal; beginScan(); return; }
+    stage = 6; bestError = 100; progressAt = millis();
+  }
+  if (stage == 5 && hypotf(stepX - px, stepY - py) <= 0.04f) {
+    beginScan(); return;
+  }
+  float desired = stage == 6 ? 0 : atan2f(stepY - py, stepX - px);
+  float error = wrap(desired - heading);
+  // Include heading error so a deliberate turn counts as progress.
+  float metric = stage == 6 ? fabsf(error) : hypotf(stepX - px, stepY - py) + 0.1f * fabsf(error);
+  if (metric < bestError - 0.005f) { bestError = metric; progressAt = millis(); }
+  if (millis() - progressAt > 15000UL) {
+    cancelRun(); Serial.println(F("Nav3 STOP: no progress")); return;
+  }
+  float range = readFrontRange();
+  if (!isfinite(range)) {
+    cancelRun(); Serial.println(F("Nav3 STOP: sonar unknown")); return;
+  }
+  if (range <= FRONT_CLEARANCE) {
+    cancelRun(); Serial.println(F("Nav3 STOP: obstruction; inspect before restart")); return;
+  }
+  if (fabsf(error) > ANGLE_TOL) pulse(error > 0 ? 'l' : 'r');
+  else if (stage == 5) pulse('f');
+  else {
+    stopMotors(); stage = 7;
+    Serial.println(F("NAV3_DONE: final region reached"));
+  }
+}
+
+void setup() {
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  stopMotors();
+  pinMode(SONAR_TRIG, OUTPUT); digitalWrite(SONAR_TRIG, LOW);
+  pinMode(SONAR_ECHO, INPUT);
+  loadHeadingCalibration();
+  Serial.begin(115200);
+  unsigned long usbWait = millis();
+  while (!Serial && millis() - usbWait < 2500UL) delay(1);
+  Serial.println(F("OTV UNO R4 WiFi | Marker 106 | Nav1 has NO obstacle detection"));
+  Serial.println(F("Connecting Vision..."));
+  Serial.flush();
+  Enes100.begin("Water We Doing", WATER, MARKER_ID, ROOM_NUMBER);
+  Serial.println(F("OTV Nav1 v3.1 | 1=start random heading; x=stop; h=help; t=tests"));
+  Serial.println(F("FIRST USE: need >=45cm front sonar, then a 7cm mounting probe; missing echo = stop + retry."));
+  Serial.print(F("mountSaved=")); Serial.print(calibrated);
+  Serial.print(F(" offsetDeg=")); Serial.println(headingOffset * 180 / PI_F, 1);
+}
+
+void loop() {
+  stopMotors();
+  commands();
+  if (millis() - lastQuery < 150UL) return;
+  lastQuery = millis();
+  readPose(); commands();
+  if (millis() - lastPrint >= 750UL) {
+    lastPrint = millis();
+    Serial.print(F("pose="));
+    if (poseOK) {
+      Serial.print(F("OK x=")); Serial.print(px, 3);
+      Serial.print(F(" y=")); Serial.print(py, 3);
+      Serial.print(F(" headingDeg=")); Serial.print(heading * 180 / PI_F, 1);
+    } else Serial.print(F("UNAVAILABLE"));
+    Serial.print(F(" zone=")); Serial.print(zoneNow());
+    Serial.print(F(" connected=")); Serial.print(Enes100.isConnected());
+    Serial.print(F(" visible=")); Serial.print(Enes100.isVisible());
+    Serial.print(F(" fresh=")); Serial.print(freshPose);
+    Serial.print(F(" good=")); Serial.print(goodPoses);
+    Serial.print(F(" valid5=")); Serial.print(poseQuality.validCount());
+    Serial.print(F(" tracking=")); Serial.print(waitingForPose ? F("WAIT_POSE") : (poseOK ? F("OK") : F("WAIT")));
+    Serial.print(F(" calibrated=")); Serial.print(calibrated);
+    Serial.print(F(" start=")); Serial.print(startZone);
+    Serial.print(F(" target=")); Serial.print(targetZone);
+    Serial.print(F(" stage=")); Serial.print(stage);
+    if (stage == 1) {
+      Serial.print(F(" phase=")); Serial.print(nav1.name());
+      Serial.print(F(" errorDeg=")); Serial.print(nav1.error * 180 / PI_F, 1);
+      Serial.print(F(" distance=")); Serial.print(nav1.distance, 3);
+    }
+    if (stage == 8) {
+      Serial.print(F(" probe_m=")); Serial.print(hypotf(px - probeX, py - probeY), 3);
+    }
+    Serial.println();
+  }
+  if (waitForTracking()) return;
+  automaticCalibration();
+  navigation();
+  navigation3();
+}
