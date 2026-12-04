@@ -1,9 +1,9 @@
-const int S0 = 7;
-const int S1 = 8;
-const int S2 = 11;
-const int S3 = 12;
-const int sensorOut = 2;
-const int LED = 4;
+const int S0 = 5;
+const int S1 = 4;
+const int S2 = 8;
+const int S3 = 7;
+const int sensorOut = 9;
+const int LED = 6;
 
 const int redThreshold = 780;
 const int samples = 7;
