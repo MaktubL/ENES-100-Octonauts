@@ -1,5 +1,5 @@
-const int trigPin = A3;
-const int echoPin = A4;
+const int trigPin = 11;
+const int echoPin = 10;
 
 const float sensorToBottomMm = 83.44;
 
