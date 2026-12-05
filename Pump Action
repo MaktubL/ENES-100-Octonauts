@@ -1,0 +1,30 @@
+const int pumpIn3Pin = 13;
+const unsigned long pumpRunTime = 850;
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(pumpIn3Pin, OUTPUT);
+  digitalWrite(pumpIn3Pin, LOW);  // Pump off
+
+  collectSample();                // Run once at startup
+  Serial.println("Pump cycle complete");
+}
+
+void pumpOn() {
+  digitalWrite(pumpIn3Pin, HIGH);
+}
+
+void pumpOff() {
+  digitalWrite(pumpIn3Pin, LOW);
+}
+
+void collectSample() {
+  pumpOn();
+  delay(pumpRunTime);
+  pumpOff();
+}
+
+void loop() {
+  // Intentionally empty: prevents repeated cycles
+}
