@@ -1,6 +1,10 @@
 const int trigPin = 11;
 const int echoPin = 10;
 
+// false = clean water
+// true = polluted water
+bool polluted = false;
+
 float readDistance() {
   digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
@@ -20,10 +24,10 @@ float medianDistance() {
   int count = 0;
 
   for (int i = 0; i < 15; i++) {
-    float distance = readDistance();
+    float d = readDistance();
 
-    if (distance > 0) {
-      readings[count++] = distance;
+    if (d > 0) {
+      readings[count++] = d;
     }
 
     delay(70);
@@ -41,22 +45,46 @@ float medianDistance() {
     }
   }
 
+  if (count % 2 == 0) {
+    return (readings[count / 2 - 1] +
+            readings[count / 2]) / 2.0;
+  }
+
   return readings[count / 2];
 }
 
-int detectWaterDepth(float distance) {
-  if (distance < 35 || distance > 68) {
+int detectWaterDepth(float distance, bool polluted) {
+
+  // Reject readings outside provisional valid range
+  if (distance < 20.0 || distance > 65.0) {
     return -1;
   }
 
-  if (distance >= 56) {
-    return 20;
-  }
-  else if (distance > 48) {
-    return 30;
-  }
-  else {
-    return 40;
+  if (polluted) {
+
+    // Polluted water thresholds
+    if (distance > 49.0) {
+      return 20;
+    }
+    else if (distance >= 38.0) {
+      return 30;
+    }
+    else {
+      return 40;
+    }
+
+  } else {
+
+    // Clean water thresholds
+    if (distance > 49.0) {
+      return 20;
+    }
+    else if (distance >= 34.5) {
+      return 30;
+    }
+    else {
+      return 40;
+    }
   }
 }
 
@@ -65,31 +93,26 @@ void setup() {
 
   pinMode(trigPin, OUTPUT);
   pinMode(echoPin, INPUT);
-
-  digitalWrite(trigPin, LOW);
 }
 
 void loop() {
   float distance = medianDistance();
 
-  if (distance < 0) {
-    Serial.println("Insufficient valid readings");
-  }
-  else {
-    int depth = detectWaterDepth(distance);
+  int depth = detectWaterDepth(distance, polluted);
 
-    Serial.print("Sensor distance: ");
-    Serial.print(distance, 2);
-    Serial.print(" mm | ");
+  Serial.print("Water: ");
+  Serial.print(polluted ? "Polluted" : "Clean");
 
-    if (depth == -1) {
-      Serial.println("Outside calibrated range");
-    }
-    else {
-      Serial.print("Detected water depth: ");
-      Serial.print(depth);
-      Serial.println(" mm");
-    }
+  Serial.print(" | Sensor distance: ");
+  Serial.print(distance, 2);
+  Serial.print(" mm");
+
+  if (depth == -1) {
+    Serial.println(" | INVALID READING");
+  } else {
+    Serial.print(" | Detected depth: ");
+    Serial.print(depth);
+    Serial.println(" mm");
   }
 
   delay(500);
