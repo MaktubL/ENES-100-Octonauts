@@ -1,0 +1,96 @@
+const int trigPin = 11;
+const int echoPin = 10;
+
+float readDistance() {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, 30000);
+
+  if (duration == 0) return -1;
+
+  return duration * 0.343 / 2.0;
+}
+
+float medianDistance() {
+  float readings[15];
+  int count = 0;
+
+  for (int i = 0; i < 15; i++) {
+    float distance = readDistance();
+
+    if (distance > 0) {
+      readings[count++] = distance;
+    }
+
+    delay(70);
+  }
+
+  if (count < 8) return -1;
+
+  for (int i = 0; i < count - 1; i++) {
+    for (int j = i + 1; j < count; j++) {
+      if (readings[j] < readings[i]) {
+        float temp = readings[i];
+        readings[i] = readings[j];
+        readings[j] = temp;
+      }
+    }
+  }
+
+  return readings[count / 2];
+}
+
+int detectWaterDepth(float distance) {
+  if (distance < 35 || distance > 68) {
+    return -1;
+  }
+
+  if (distance >= 56) {
+    return 20;
+  }
+  else if (distance > 48) {
+    return 30;
+  }
+  else {
+    return 40;
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+
+  digitalWrite(trigPin, LOW);
+}
+
+void loop() {
+  float distance = medianDistance();
+
+  if (distance < 0) {
+    Serial.println("Insufficient valid readings");
+  }
+  else {
+    int depth = detectWaterDepth(distance);
+
+    Serial.print("Sensor distance: ");
+    Serial.print(distance, 2);
+    Serial.print(" mm | ");
+
+    if (depth == -1) {
+      Serial.println("Outside calibrated range");
+    }
+    else {
+      Serial.print("Detected water depth: ");
+      Serial.print(depth);
+      Serial.println(" mm");
+    }
+  }
+
+  delay(500);
+}
