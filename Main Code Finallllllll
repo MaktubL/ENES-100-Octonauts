@@ -3,6 +3,8 @@
 #include <math.h>
 #include <EEPROM.h>
 #include <string.h>
+bool postMissionQueued=false,postMissionEngaged=false;
+unsigned long postQueuedAt=0;
 // Pin definitions embedded: no separate OTV_Pins.h file required.
 
 
@@ -55,11 +57,11 @@ const int MARKER_ID = 106, ROOM_NUMBER = 1116;
 // v2 intentionally invalidates offsets recorded before the marker was moved.
 const uint16_t MOUNT_CALIBRATION_VERSION = 2;
 const byte SONAR_TRIG = OTVPins::FRONT_TRIG, SONAR_ECHO = OTVPins::FRONT_ECHO;
-// Front sonar: Echo=D2, Trig=D3. Depth/color pins are reserved, not yet read.
+// Front sonar: Echo=D2, Trig=D3. Depth/color use team-provided mission routines.
 // Check readings with 'u' before any navigation test.
 const bool FRONT_SONAR_CONNECTED = true;
 // Confirm the real gap and footprint before allowing Nav 3.
-const bool NAV3_GEOMETRY_CONFIRMED = false;
+const bool NAV3_GEOMETRY_CONFIRMED = false; // Old Nav3 remains disabled.
 const float FIELD_MARGIN = 0.30f; // provisional marker-centred swept footprint
 const float FRONT_CLEARANCE = 0.40f; // provisional: sensor to obstruction
 const float NAV3_STEP = 0.15f;
@@ -145,8 +147,8 @@ public:
     if (action != 'f') return 0;
     if (remaining <= 0.08f) return 20UL;
     if (fabsf(error)>0.07f || fabsf(crossTrack)>0.04f) return 40UL;
-    if (remaining <= 0.20f) return faster ? (uy < 0 ? 80UL : 60UL) : 25UL;
-    return faster ? (uy < 0 ? 250UL : 200UL) : 45UL;
+    if (remaining <= 0.20f) return faster ? (uy < 0 ? 100UL : 80UL) : 25UL;
+    return faster ? 300UL : 45UL;
   }
   char fail(const char* reason) { phase = FAILED; failure = reason; return 0; }
   // Each call is ONE fresh, qualified Vision observation, not a loop tick.
@@ -254,7 +256,7 @@ const float MISSION_B_X = 0.316f, MISSION_B_Y = 0.464f;
 const float STANDOFF = 0.25f;
 // Screenshot: stable readings x=0.388 y=0.629, metres (Marker centre).
 const float PARK_B_X = 0.388f, PARK_B_Y = 0.629f;
-const float PARK_A_X = 0.289f, PARK_A_Y = 1.286f;
+const float PARK_A_X = 0.289f, PARK_A_Y = 1.311f;
 const float POSITION_TOL = 0.04f;
 const float ANGLE_TOL = 0.12f;
 
@@ -288,6 +290,8 @@ byte depthAttempts = 0, depthValid = 0, depthCount = 0;
 unsigned long taskAt = 0, nextSampleAt = 0, totalRed = 0;
 float depthGroup[15];
 bool waterPolluted=false, sampleComplete=false, rumbleLatched=false;
+bool depthResultValid=false;
+int measuredDepthMm=-1;
 byte rumbleCount=0;
 unsigned long lastRumbleAt=0;
 
@@ -296,9 +300,19 @@ void stopMotors() {
   digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
 }
 
+// One automatic mission per reset/power-on. Never re-arm after stop/failure.
+byte parkingRetry=0,finalFacingFrames=0;
+bool finalFacing=false,parkingFallback=false;
+unsigned long parkingRetryAt=0,finalFacingAt=0;
+const unsigned long AUTO_START_DELAY_MS=5000UL;
+unsigned long poweredAt=0;
+bool autoStartPending=true;
 void cancelRun() {
+  autoStartPending=false;
+  finalFacing=false;parkingRetry=0;
   digitalWrite(OTVPins::PUMP_CONTROL, LOW);
-  taskPhase=0; sampleComplete=false; rumbleCount=0; rumbleLatched=false; digitalWrite(OTVPins::COLOR_LED,LOW);
+  postMissionQueued=false;
+  taskPhase=0; sampleComplete=false; depthResultValid=false; measuredDepthMm=-1; rumbleCount=0; rumbleLatched=false; digitalWrite(OTVPins::COLOR_LED,LOW);
   stopMotors();
   stage = 0;
   waitingForPose = false;
@@ -311,6 +325,8 @@ void pulseFor(char direction, unsigned long requestedMs) {
     digitalWrite(IN2, HIGH); digitalWrite(IN3, HIGH);
   } else if (direction == 'l') {
     digitalWrite(IN1, HIGH); digitalWrite(IN3, HIGH);
+  } else if (direction == 'b') {
+    digitalWrite(IN1,HIGH);digitalWrite(IN4,HIGH);
   } else if (direction == 'r') {
     digitalWrite(IN2, HIGH); digitalWrite(IN4, HIGH);
   }
@@ -321,7 +337,8 @@ void pulseFor(char direction, unsigned long requestedMs) {
   while (millis() - began < duration) {
     // Consume line endings too, so they cannot hide a queued stop.
     while (Serial.available()) {
-      if (Serial.read() == 'x') {
+      char stopCommand=Serial.read();
+      if (stopCommand == 'x' || stopCommand == 'X') {
         cancelRun();
         Serial.println(F("STOP by x"));
         return;
@@ -437,6 +454,7 @@ bool invalidateHeadingCalibration() {
 }
 
 void beginNav1Controller() {
+  parkingRetry=0;finalFacing=false;parkingFallback=false;finalFacingFrames=0;
   if (targetZone == 'B') {
     // Explicit parking coordinate: do NOT subtract a standoff a second time.
     nav1.begin(PARK_B_X, PARK_B_Y, finalHeading, 0.0f, px, py, millis());
@@ -450,7 +468,7 @@ void beginNav1Controller() {
   Serial.print(','); Serial.print(targetY, 3);
   Serial.print(F(") routeHeadingDeg=")); Serial.print(finalHeading * 180 / PI_F, 1);
   Serial.print(F(" expectedMarkerDeg=")); Serial.println(wrap(finalHeading - headingOffset) * 180 / PI_F, 1);
-  Serial.println(F("ROUTE: B-to-A=fixed(0.289,1.286); A-to-B=fixed(0.388,0.629); align before stop"));
+  Serial.println(F("ROUTE: B-to-A=fixed(0.289,1.311); A-to-B=fixed(0.388,0.629); align before stop"));
 }
 
 bool startAutomaticCalibration(bool thenNavigate) {
@@ -537,21 +555,14 @@ void automaticCalibration() {
 }
 
 void startNav1() {
+  autoStartPending=false;
   Serial.print(F("START_CHECK stage=")); Serial.print(stage);
   Serial.print(F(" zone=")); Serial.print(zoneNow());
   Serial.print(F(" pose=")); Serial.print(poseOK);
   Serial.print(F(" calibrated=")); Serial.print(calibrated);
   Serial.print(F(" retainedTarget=")); Serial.println(nav1HasTarget);
-  // Explicit 1 after completed sampling starts a new run from CURRENT zone.
-  // Never restart while the automatic mission task is still working.
-  if (stage == 3 && taskPhase == 0) {
-    if (!poseOK || !poseQuality.ready() || zoneNow() == '?') {
-      Serial.println(F("NEW START refused: need qualified pose in A/B")); return;
-    }
-    cancelRun(); nav1HasTarget=false;
-    missionClockActive=false; missionExpired=false;
-    startZone=targetZone='?';
-    Serial.println(F("NEW RUN: previous task finished; detecting current A/B"));
+  if(stage==3){
+    Serial.println(F("Mission parked/finished;send n then1 for a NEW run"));return;
   }
   if (missionExpired) { Serial.println(F("Send n for a new mission")); return; }
   if (stage == 1 || stage == 8 || stage == 9) {
@@ -575,9 +586,6 @@ void startNav1() {
     finalHeading = targetZone == 'A' ? PI_F/2 : -PI_F/2;
     nav1HasTarget = true;
   } else {
-    if (zoneNow() == targetZone) {
-      Serial.println(F("RELOCATED_TO_TARGET: send n then 1 to select the opposite site")); return;
-    }
     Serial.println(F("RESUME_NAV1: keeping original target; n then 1 selects a new start"));
   }
   if (!missionClockActive) { missionStartedAt=millis(); missionClockActive=true; }
@@ -677,16 +685,16 @@ void startNav3() {
 void commands() {
   while (Serial.available()) {
     char c = Serial.read();
-    if (c == 'x') {
+    if (c == 'x' || c == 'X') {
       cancelRun(); Serial.println(F("STOP by x; Nav1 target retained (1=resume, n=new)"));
     } else if (c == '1') startNav1();
-    else if (c == '3') startNav3();
+    else if (c == '3') Serial.println(F("Nav3 disabled in PREMISSION test build"));
     else if (c == 't') runControllerTests();
     else if (c == 's') {
       if (motionActive()) Serial.println(F("SPEED refused: send x before changing profile"));
       else {
         fasterCruise = !fasterCruise;
-        Serial.println(fasterCruise ? F("SPEED=CRUISE: far straight pulse 200ms") :
+        Serial.println(fasterCruise ? F("SPEED=CRUISE: far straight pulse 300ms") :
                                      F("SPEED=BASELINE: far straight pulse 45ms"));
       }
     }
@@ -722,15 +730,15 @@ void commands() {
         if (isfinite(range)) Serial.println(range, 3);
         else Serial.println(F("UNKNOWN / disconnected / no echo"));
       }
-    } else if (c == 'f' || c == 'l' || c == 'r') {
-      if (stage == 0) pulse(c);
+    } else if (c == 'f' || c == 'b' || c == 'l' || c == 'r') {
+      if (stage == 0) pulseFor(c,200UL);
       else Serial.println(F("Manual pulse refused: send x first"));
     } else if (c == 'h' || c == '?') {
       Serial.println(F("1=Nav1 (first run auto-detects mount); x=stop; n=new mission"));
       Serial.println(F("a=auto mount calibration; k=forget mount; c=optional manual +X calibration"));
       Serial.println(F("u=sonar; d=stop + diagnostics; t=non-moving controller tests"));
       Serial.println(F("s=toggle CRUISE/BASELINE while stopped; Nav1 straight only after alignment"));
-      Serial.println(F("f/l/r=IDLE manual pulse; 3=Nav3 (geometry gate still active)"));
+      Serial.println(F("f/l/r=IDLE manual pulse; PostNav starts automatically after water sampling;3 remains disabled"));
     } else if (c == 'c') {
       if (stage != 0 || !poseOK || !poseQuality.ready())
         Serial.println(F("c refused: need IDLE + current qualified pose"));
@@ -748,29 +756,44 @@ void commands() {
 }
 
 void navigation() {
-  if (stage != 1 || !freshPose || !readyToMove()) return;
-  char action = nav1.step(px, py, heading, millis());
-  if (previousNavPhase != byte(nav1.phase)) {
-    previousNavPhase = byte(nav1.phase);
-    Serial.print(F("NAV1 phase=")); Serial.println(nav1.name());
+  if(stage!=1 || !freshPose || !readyToMove())return;
+  if(finalFacing){
+    float error=wrap(finalHeading-heading);
+    if(fabsf(error)<=.07f){
+      if(++finalFacingFrames<3)return;
+    }else{
+      finalFacingFrames=0;
+      if(millis()-finalFacingAt<6000UL){
+        pulseFor(error>0?'l':'r',fabsf(error)>.20f?40UL:15UL);return;
+      }
+      parkingFallback=true;
+      Serial.println(F("FINAL_HEADING_UNCONFIRMED:bounded alignment expired;operator requested mission fallback"));
+    }
+    stopMotors();finalFacing=false;stage=3;nav1HasTarget=false;
+    Serial.println(parkingFallback?F("MISSION_FALLBACK:parking not fully confirmed;starting sensors at current location"):
+      F("ARRIVED_AND_FACING:starting water mission"));
+    Enes100.print("Parking heading bodyDeg=");Enes100.print(heading*180/PI_F);
+    Enes100.print(" markerDeg=");Enes100.println(rawHeading*180/PI_F);
+    if(parkingFallback)Enes100.println("WARNING:parking/heading unconfirmed;Mission fallback requested.");
+    startMissionSensors();return;
   }
-  if (nav1.phase == Nav1Controller::FAILED) {
-    cancelRun();
-    Serial.print(F("NAV1 STOP: ")); Serial.print(nav1.failure);
-    Serial.println(F("; target retained, 1 resumes"));
-    return;
+  char action=nav1.step(px,py,heading,millis());
+  if(nav1.phase==Nav1Controller::DONE){
+    stopMotors();finalFacing=true;finalFacingAt=millis();finalFacingFrames=0;return;
   }
-  if (nav1.phase == Nav1Controller::DONE) {
-    stopMotors(); stage = 3; nav1HasTarget = false;
-    Serial.println(F("ARRIVED: configured parking point; motors OFF"));
-    startMissionSensors();
-    return;
+  bool retryExpired=parkingRetry>0 && millis()-parkingRetryAt>=4000UL;
+  if(nav1.phase==Nav1Controller::FAILED || retryExpired){
+    stopMotors();
+    Serial.print(F("PARK_ATTEMPT_END reason="));Serial.println(retryExpired?"RETRY4SECOND_LIMIT":nav1.failure);
+    if(parkingRetry<3){
+      ++parkingRetry;parkingRetryAt=millis();
+      Serial.print(F("PARK_RETRY="));Serial.println(parkingRetry);
+      nav1.begin(targetX,targetY,finalHeading,0.0f,px,py,millis());return;
+    }
+    parkingFallback=true;finalFacing=true;finalFacingAt=millis();finalFacingFrames=0;
+    Serial.println(F("PARK3RETRIES_EXHAUSTED:final vertical alignment then Mission fallback"));return;
   }
-  if (action == 'f') {
-    pulseFor('f', nav1.pulseMs(action, fasterCruise));
-  } else if (action == 'l' || action == 'r') {
-    pulseFor(action, nav1.pulseMs(action, fasterCruise));
-  }
+  if(action=='f'||action=='l'||action=='r')pulseFor(action,nav1.pulseMs(action,fasterCruise));
 }
 
 // Experimental local planner. Stops at unknown space; it can get trapped.
@@ -909,21 +932,22 @@ bool missionDeadline() {
   }
   return missionExpired;
 }
-// Small test sample only: 200ms total ON, nominal725ms elapsed, 900ms cutoff.
+// Final user-selected pump setting:2050ms continuous ON;2.4s cutoff.
 // This is NOT calibrated to25mL. Pump on-state voltage is unchanged.
-const unsigned long PUMP_TOTAL_ON_MS = 200UL;
-const unsigned long PUMP_MAX_ELAPSED_MS = 900UL;
+const unsigned long PUMP_TOTAL_ON_MS = 2050UL;
+const unsigned long PUMP_MAX_ELAPSED_MS = 2400UL;
 unsigned long pumpCycleStarted = 0;
-const unsigned long PUMP_BURST_MS = 25UL, PUMP_PAUSE_MS = 75UL;
+const unsigned long PUMP_BURST_MS = 2050UL, PUMP_PAUSE_MS = 0UL;
 bool pumpWait(unsigned long duration) {
   unsigned long began=millis();
   while(millis()-began<duration) {
     while(Serial.available()) {
-      if(Serial.read()=='x') { cancelRun(); Serial.println(F("PUMP ABORTED by x")); return false; }
+      char stopCommand=Serial.read();
+      if(stopCommand=='x'||stopCommand=='X') { cancelRun(); Serial.println(F("PUMP ABORTED by x")); return false; }
     }
     if(millis()-pumpCycleStarted >= PUMP_MAX_ELAPSED_MS) {
       digitalWrite(OTVPins::PUMP_CONTROL,LOW);
-      taskFail("PUMP_900MS_CUTOFF"); return false;
+      taskFail("PUMP_2400MS_CUTOFF"); return false;
     }
     if(missionDeadline()) return false;
     delay(1);
@@ -932,7 +956,7 @@ bool pumpWait(unsigned long duration) {
 }
 bool collectWaterSample() {
   stopMotors();
-  Serial.println(F("PUMP SMALL TEST:25ms ON/75ms OFF,totalON200ms,cutoff900ms; volume UNCALIBRATED"));
+  Serial.println(F("PUMP START:continuous2050ms;slightly increased sample;volume not measured"));
   pumpCycleStarted=millis();
   unsigned long remaining=PUMP_TOTAL_ON_MS;
   while(remaining) {
@@ -949,62 +973,112 @@ bool collectWaterSample() {
 }
 
 void startMissionSensors() {
-  sampleComplete=false; rumbleCount=0; rumbleLatched=false;
-  taskPhase=1; arrivalFrames=0; taskAt=millis();
-  Serial.println(F("TASK: confirming stationary arrival; sensors must be over water"));
+  stopMotors();digitalWrite(OTVPins::PUMP_CONTROL,LOW);
+  sampleComplete=false;depthResultValid=false;measuredDepthMm=-1;
+  rumbleCount=0;rumbleLatched=false;
+  colorAttempts=colorValid=0;totalRed=0;taskAt=millis();
+  digitalWrite(OTVPins::COLOR_LED,HIGH);taskPhase=2;nextSampleAt=taskAt+50UL;
+  Serial.println(parkingFallback?F("MISSION START:FALLBACK current position;COLOR sampling"):F("MISSION START:coordinate arrival accepted;COLOR sampling"));
+  Enes100.println(parkingFallback?"PARKING UNCONFIRMED:starting water sensors by requested fallback.":"ARRIVED:starting water mission sensors.");
 }
-void missionSensorsTick() {
-  if (!taskPhase || stage!=3) return;
-  stopMotors();
-  unsigned long now=millis();
-  if (taskPhase==1) {
-    if (now-taskAt>5000UL) { taskFail("ARRIVAL_NOT_CONFIRMED"); return; }
-    if (!poseOK) { arrivalFrames=0; return; }
-    if (!freshPose) return;
-    if (hypotf(px-nav1.targetX,py-nav1.targetY)>(targetZone=='B' ? 0.05f : 0.10f) ||
-        fabsf(wrap(heading-finalHeading))>0.21f) { arrivalFrames=0; return; }
-    if (++arrivalFrames<3) return;
-    colorAttempts=colorValid=0; totalRed=0;
-    digitalWrite(OTVPins::COLOR_LED,HIGH);
-    taskPhase=2; nextSampleAt=now+50UL; return;
-  }
-  if (taskPhase==2) {
-    if ((long)(now-nextSampleAt)<0) return;
-    unsigned long red=pulseIn(OTVPins::COLOR_OUT,LOW,100000UL);
-    ++colorAttempts; if(red) { totalRed+=red; ++colorValid; }
-    nextSampleAt=millis()+150UL;
-    if(colorAttempts<7) return;
-    digitalWrite(OTVPins::COLOR_LED,LOW);
-    if(colorValid<4) { taskFail("COLOR_INSUFFICIENT_VALID_READINGS"); return; }
-    float avg=(float)totalRed/colorValid;
-    Serial.print(F("COLOR averageRed_us=")); Serial.print(avg,2);
-    waterPolluted=avg<780;
-    Serial.println(waterPolluted ? F(" POLLUTED") : F(" CLEAN"));
-    depthAttempts=depthValid=depthCount=0; taskAt=millis();
-    nextSampleAt=taskAt; taskPhase=3; return;
-  }
-  if(now-taskAt>=10000UL) { taskFail("DEPTH_TIMEOUT"); return; }
-  if((long)(now-nextSampleAt)<0) return;
-  float d=readDownRange();
-  if(isfinite(d) && d>0) depthGroup[depthValid++]=d;
-  ++depthAttempts; nextSampleAt=millis()+70UL;
-  if(depthAttempts<15) return;
-  if(depthValid<8) { taskFail("DEPTH_INSUFFICIENT_VALID_READINGS"); return; }
-  sortDepth(depthGroup,depthValid);
-  float median=depthGroup[depthValid/2];
-  if(depthValid%2==0) median=(median+depthGroup[depthValid/2-1])/2;
-  int depth=classifyDepth(median);
-  Serial.print(F("DEPTH sensor_mm=")); Serial.println(median,2);
-  if(depth<0) { taskFail("DEPTH_OUTSIDE_CALIBRATION"); return; }
-  Serial.print(F("DEPTH detected_mm=")); Serial.println(depth);
-  taskPhase=0;
-  if(!collectWaterSample()) return;
+void finishMissionSample(){
+  taskPhase=0;stopMotors();
+  // User explicitly requested pumping independent of depth validity.
+  // Starting1 assumes operator placed the inlet in water and collection vessel ready.
+  if(!collectWaterSample())return;
   sampleComplete=true;
-  Serial.println(F("WAIT_NAV3: sample cycle complete; obstacle route validation still required"));
-  return;
+  Serial.print(F("MISSION SUMMARY: color="));Serial.print(waterPolluted?F("POLLUTED"):F("CLEAN"));
+  Serial.print(F(" depth_mm="));if(depthResultValid)Serial.print(measuredDepthMm);else Serial.print(F("UNKNOWN"));
+  Serial.println(F(" pump_cycle=2050ms_done;collected_volume=UNVERIFIED"));
+  // Result telemetry for demonstration without a USB computer.
+  Enes100.print("Water pollution: ");Enes100.println(waterPolluted?"POLLUTED":"CLEAN");
+  if(depthResultValid){Enes100.print("Water depth: ");Enes100.print(measuredDepthMm);Enes100.println(" mm");}
+  else Enes100.println("Water depth: UNKNOWN");
+  // Separate front-range report: not a claim of debris detection by ultrasound.
+  delay(65);float front=readFrontRange();
+  Serial.print(F("FRONT distance_mm="));if(isfinite(front))Serial.println(front*1000,1);else Serial.println(F("UNKNOWN"));
+  Enes100.print("Front obstacle within300mm: ");
+  Enes100.println(!isfinite(front)?"UNKNOWN":front<=.30f?"YES":"NO (ray only)");
+  Enes100.println("Pump completed:2050ms;volume uncalibrated. Starting post-mission navigation.");
+  postQueuedAt=millis();postMissionQueued=true;
+}
+
+void missionSensorsTick() {
+  if(!taskPhase || stage!=3)return;
+  stopMotors();unsigned long now=millis();
+  if(taskPhase==2){
+    if((long)(now-nextSampleAt)<0)return;
+    unsigned long red=pulseIn(OTVPins::COLOR_OUT,LOW,100000UL);
+    ++colorAttempts;if(red){totalRed+=red;++colorValid;}
+    nextSampleAt=millis()+150UL;
+    if(colorAttempts<7)return;
+    digitalWrite(OTVPins::COLOR_LED,LOW);
+    if(colorValid<4){taskFail("COLOR_INSUFFICIENT_VALID_READINGS");return;}
+    float avg=(float)totalRed/colorValid;waterPolluted=avg<780;
+    Serial.print(F("COLOR averageRed_us="));Serial.print(avg,2);
+    Serial.println(waterPolluted?F(" POLLUTED"):F(" CLEAN"));
+    depthAttempts=depthValid=depthCount=0;taskAt=millis();
+    nextSampleAt=taskAt;taskPhase=3;
+    Serial.println(F("DEPTH START:teammate15-sample median classifier"));return;
+  }
+  if(taskPhase!=3)return;
+  if(now-taskAt>=10000UL){
+    Serial.println(F("Water depth: UNKNOWN (timeout);independent sample cycle follows."));
+    finishMissionSample();return;
+  }
+  if((long)(now-nextSampleAt)<0)return;
+  float d=readDownRange();
+  if(isfinite(d)&&d>0&&depthValid<15)depthGroup[depthValid++]=d;
+  ++depthAttempts;nextSampleAt=millis()+70UL;
+  if(depthAttempts<15)return;
+  if(depthValid>=8){
+    sortDepth(depthGroup,depthValid);
+    float median=depthGroup[depthValid/2];
+    if(depthValid%2==0)median=(median+depthGroup[depthValid/2-1])/2;
+    measuredDepthMm=classifyDepth(median);depthResultValid=measuredDepthMm>=0;
+    Serial.print(F("DEPTH sensor_distance_mm="));Serial.println(median,2);
+    if(depthResultValid){
+      Serial.print(F("Water depth: "));Serial.print(measuredDepthMm);Serial.println(F(" mm."));
+    }else Serial.println(F("Water depth: UNKNOWN (outside teammate calibration)."));
+  }else Serial.println(F("Water depth: UNKNOWN (insufficient echoes)."));
+  finishMissionSample();
+}
+
+#include "OTV_PostNav.h"
+void handoffPostMission(){
+  stopMotors();commands();if(!postMissionQueued || missionDeadline())return;
+  readPose();
+  if(!freshPose || !poseOK || !poseQuality.ready()){
+    if(millis()-postQueuedAt>5000UL){
+      postMissionQueued=false;postMissionEngaged=true;stage=20;
+      PostNav::fail("HANDOFF_POSE_NOT_RECOVERED_5SECONDS");
+    }
+    delay(20);return;
+  }
+  postMissionQueued=false;postMissionEngaged=true;stage=20;stopMotors();
+  PostNav::offset=headingOffset;PostNav::calibrated=calibrated;
+  PostNav::px=px;PostNav::py=py;PostNav::heading=heading;
+  PostNav::poseOK=poseOK && millis()-lastPoseAt<=POSE_TIMEOUT_MS;
+  PostNav::lastFresh=lastPoseAt;PostNav::goodCount=poseQuality.validCount();
+  PostNav::goodBits=31;
+  PostNav::start();
+  if(!PostNav::active)Enes100.println("Post navigation start refused:check pose,calibration,parking location.");
+}
+
+void autoStartTick() {
+  if(!autoStartPending)return;
+  if(millis()-poweredAt<AUTO_START_DELAY_MS)return;
+  // Vision can take longer than10s. Keep waiting, with all motors stopped.
+  if(stage!=0 || !poseOK || !poseQuality.ready() || zoneNow()=='?')return;
+  autoStartPending=false;
+  cancelRun();nav1HasTarget=false;missionClockActive=false;missionExpired=false;
+  startZone=targetZone='?';
+  Serial.println(F("AUTO START:5s elapsed;Vision ready;starting PreMission+Mission"));
+  startNav1();
 }
 
 void setup() {
+  poweredAt=millis();
   digitalWrite(OTVPins::PUMP_CONTROL, LOW);
   pinMode(OTVPins::PUMP_CONTROL, OUTPUT);
   missionSensorsSetup();
@@ -1015,15 +1089,13 @@ void setup() {
   pinMode(SONAR_ECHO, INPUT);
   loadHeadingCalibration();
   Serial.begin(115200);
-  unsigned long usbWait = millis();
-  while (!Serial && millis() - usbWait < 2500UL) delay(1);
   Serial.println(F("OTV UNO R4 WiFi | Marker 106 | Nav1 has NO obstacle detection"));
   Serial.println(F("Connecting Vision..."));
   Serial.flush();
   Enes100.begin("Water We Doing", WATER, MARKER_ID, ROOM_NUMBER);
-  Serial.println(F("OTV Nav1 v4.9 FIXED_AB+SMALL_SAMPLE | 1=start random heading; x=stop; h=help; t=tests"));
+  Serial.println(F("OTV Nav1 v6.4 FULL MISSION POOL EXIT20-30CM AUTO5S | auto start after5s+Vision ready; x=stop; h=help"));
   Serial.println(F("PINS: motor=A0/A1/A2/A3; front echo=D2 trig=D3; pump IN3=D13 IN4=GND"));
-  Serial.println(F("CRUISE: 200/60/20ms straight pulses; 25cm standoff; no final turn"));
+  Serial.println(F("PARK: A=(0.289,1.311),B=(0.388,0.629);correct heading en route;PUMP2050ms"));
   Serial.println(F("MARKER REMOUNTED: x then a to replace saved offset; no need to point along +X."));
   Serial.println(F("FIRST USE: need >=45cm front sonar, then a 7cm mounting probe; missing echo = stop + retry."));
   Serial.print(F("mountSaved=")); Serial.print(calibrated);
@@ -1031,12 +1103,15 @@ void setup() {
 }
 
 void loop() {
+  if(postMissionQueued){handoffPostMission();if(postMissionQueued)return;}
+  if(postMissionEngaged){PostNav::tick();return;}
   stopMotors();
   commands();
   if (missionDeadline()) return;
   if (millis() - lastQuery < 150UL) return;
   lastQuery = millis();
   readPose(); commands();
+  autoStartTick();
   if (millis() - lastPrint >= 750UL) {
     lastPrint = millis();
     Serial.print(F("pose="));
@@ -1078,7 +1153,5 @@ void loop() {
   if (waitForTracking()) return;
   automaticCalibration();
   navigation();
-  rumbleTick();
-  navigation3();
   missionSensorsTick();
 }
