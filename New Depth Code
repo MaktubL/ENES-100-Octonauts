@@ -1,9 +1,10 @@
 const int trigPin = 11;
 const int echoPin = 10;
+const int pumpPin = 13;
 
 // false = clean water
 // true = polluted water
-bool polluted = false;
+bool polluted = true;
 
 float readDistance() {
   digitalWrite(trigPin, LOW);
@@ -21,22 +22,22 @@ float readDistance() {
 
 float medianDistance() {
   float readings[15];
-  int count = 0;
+  int valid = 0;
 
   for (int i = 0; i < 15; i++) {
     float d = readDistance();
 
     if (d > 0) {
-      readings[count++] = d;
+      readings[valid++] = d;
     }
 
     delay(70);
   }
 
-  if (count < 8) return -1;
+  if (valid < 8) return -1;
 
-  for (int i = 0; i < count - 1; i++) {
-    for (int j = i + 1; j < count; j++) {
+  for (int i = 0; i < valid - 1; i++) {
+    for (int j = i + 1; j < valid; j++) {
       if (readings[j] < readings[i]) {
         float temp = readings[i];
         readings[i] = readings[j];
@@ -45,66 +46,66 @@ float medianDistance() {
     }
   }
 
-  if (count % 2 == 0) {
-    return (readings[count / 2 - 1] +
-            readings[count / 2]) / 2.0;
+  if (valid % 2 == 0) {
+    return (readings[valid / 2 - 1] +
+            readings[valid / 2]) / 2.0;
   }
 
-  return readings[count / 2];
+  return readings[valid / 2];
 }
 
-int detectWaterDepth(float distance, bool polluted) {
-
-  // Reject readings outside provisional valid range
-  if (distance < 20.0 || distance > 65.0) {
-    return -1;
-  }
+int classifyDepth(float d) {
+  if (d < 20 || d > 65) return -1;
 
   if (polluted) {
-
-    // Polluted water thresholds
-    if (distance > 49.0) {
-      return 20;
-    }
-    else if (distance >= 38.0) {
-      return 30;
-    }
-    else {
-      return 40;
-    }
-
+    if (d > 50.42) return 20;
+    if (d >= 37.65) return 30;
+    return 40;
   } else {
-
-    // Clean water thresholds
-    if (distance > 49.0) {
-      return 20;
-    }
-    else if (distance >= 34.5) {
-      return 30;
-    }
-    else {
-      return 40;
-    }
+    if (d > 53.68) return 20;
+    if (d >= 42.45) return 30;
+    return 40;
   }
 }
 
 void setup() {
-  Serial.begin(9600);
+  digitalWrite(pumpPin, LOW);
+  pinMode(pumpPin, OUTPUT);
 
+  Serial.begin(9600);
   pinMode(trigPin, OUTPUT);
   pinMode(echoPin, INPUT);
 }
 
 void loop() {
-  float distance = medianDistance();
+  int groups = polluted ? 3 : 1;
+  float selected = -1;
 
-  int depth = detectWaterDepth(distance, polluted);
+  for (int i = 0; i < groups; i++) {
+    float d = medianDistance();
+
+    Serial.print("Group ");
+    Serial.print(i + 1);
+    Serial.print(": ");
+    Serial.print(d, 2);
+    Serial.println(" mm");
+
+    if (d >= 20 && d <= 65) {
+      if (selected < 0 || d < selected) {
+        selected = d;
+      }
+    }
+
+    delay(100);
+  }
+
+  int depth = classifyDepth(selected);
 
   Serial.print("Water: ");
   Serial.print(polluted ? "Polluted" : "Clean");
 
   Serial.print(" | Sensor distance: ");
-  Serial.print(distance, 2);
+  Serial.print(selected, 2);
   Serial.print(" mm");
 
   if (depth == -1) {
@@ -115,5 +116,6 @@ void loop() {
     Serial.println(" mm");
   }
 
+  Serial.println("--------------------");
   delay(500);
 }
